@@ -8,6 +8,280 @@
 </style>
 </head>
 <body>
+<input type="file" id="fileInput" accept=".vgm,.vgz">
+<pre id="log"></pre>
+<script>
+const log = (msg) => {
+  const el = document.getElementById('log');
+  el.textContent += msg + '\n';
+  el.scrollTop = el.scrollHeight;
+};
+
+// ==========================================
+// 1. QSound DSP エミュレータ (線形補間 + 3D空間処理)
+// ==========================================
+class QSoundDSP {
+  constructor(clock, rom) {
+    this.nativeRate = clock / 166.0; // 約 24,096.38 Hz
+    this.rom = rom;
+    this.enable3D = true;
+
+    this.channels = Array.from({ length: 16 }, () => ({
+      bank: 0,
+      addr: 0,
+      pitch: 0,
+      loopLen: 0,
+      endAddr: 0,
+      vol: 0,
+      pan: 0x0120,
+      active: false
+    }));
+
+    // 3Dオーディオ用の左右ディレイライン (リングバッファ)
+    this.delayBufL = new Float32Array(1024);
+    this.delayBufR = new Float32Array(1024);
+    this.delayPos = 0;
+
+    // 33段階 (0x10〜0x30) のパンニング＆3Dテーブルを事前計算
+    this.panTable = Array.from({ length: 33 }, (_, i) => {
+      const norm = (i - 16) / 16.0; // -1.0(左) 〜 0.0(中央) 〜 +1.0(右)
+      const angle = (norm + 1.0) * Math.PI * 0.25;
+      return {
+        gainL: Math.cos(angle),
+        gainR: Math.sin(angle),
+        // 両耳間時間差 (ITD): 遠い側の耳へ最大16サンプル(約0.66ms)遅延させる
+        delayL: Math.max(0, Math.round(norm * 16)),
+        delayR: Math.max(0, Math.round(-norm * 16)),
+        // 逆位相クロストーク (スピーカー外側に定位させるQSound特有の位相干渉)
+        crossL: -0.25 * Math.max(0, norm),
+        crossR: -0.25 * Math.max(0, -norm)
+      };
+    });
+  }
+write(reg, val) {
+    if (reg < 0x80) {
+      const ch = this.channels[reg >> 3];
+      const param = reg & 0x07;
+
+      if (param === 0) ch.bank = (val & 0x7FFF) << 16;
+      else if (param === 1) {
+        // 上位20bitが整数部、下位12bitが小数部
+        ch.addr = (val << 12) | (ch.addr & 0x0FFF);
+        ch.active = true;
+      }
+      else if (param === 2) ch.pitch = val;
+      else if (param === 3) {
+        // レジスタ3は小数部 (12bit)
+        ch.addr = (ch.addr & 0xFFFFF000) | (val & 0x0FFF);
+      }
+      else if (param === 4) ch.loopLen = val;
+      else if (param === 5) ch.endAddr = val;
+      else if (param === 6) {
+        ch.vol = val;
+        if (val === 0) ch.active = false;
+      }
+    } else if (reg >= 0x80 && reg < 0x90) {
+      this.channels[reg - 0x80].pan = val;
+    }
+  }
+  step() {
+    let mixL = 0;
+    let mixR = 0;
+
+    for (let i = 0; i < 16; i++) {
+      const ch = this.channels[i];
+      if (!ch.active || ch.vol === 0 || ch.pitch === 0) continue;
+
+      const offset = ch.addr >>> 12;
+      // 修正後
+const frac = (ch.addr & 0x0FFF) / 4096.0;
+      const romIdx = ch.bank | offset;
+
+      // 【改善1】ROM読み出し時の線形補間（高周波ノイズを除去）
+      let s0 = 0, s1 = 0;
+      if (romIdx < this.rom.length) {
+        s0 = this.rom[romIdx] / 128.0;
+        s1 = (romIdx + 1 < this.rom.length) ? (this.rom[romIdx + 1] / 128.0) : s0;
+      }
+      const sample = s0 + (s1 - s0) * frac;
+
+      // アドレス進行＆ループ判定
+      ch.addr = (ch.addr + ch.pitch) >>> 0;
+      const nextOffset = ch.addr >>> 12;
+      if (ch.endAddr > 0 && nextOffset >= ch.endAddr) {
+        if (ch.loopLen > 0) {
+          ch.addr = ((nextOffset - ch.loopLen) << 12) | (ch.addr & 0x0FFF);
+        } else {
+          ch.active = false;
+          ch.vol = 0;
+        }
+      }
+
+      const amp = ch.vol / 4096.0;
+      const signal = sample * amp;
+
+      // パンニング適用
+      let panIdx = (ch.pan & 0xFF) - 0x10;
+      panIdx = Math.max(0, Math.min(32, panIdx));
+      const p = this.panTable[panIdx];
+
+      if (this.enable3D) {
+        // 【改善3】QSound 3Dパンニング (遅延タップ + 逆位相クロストーク)
+        const w = this.delayPos;
+        this.delayBufL[w] = signal;
+        this.delayBufR[w] = signal;
+
+        const rL = (w - p.delayL + 1024) & 1023;
+        const rR = (w - p.delayR + 1024) & 1023;
+        const cL = (w - (p.delayR + 6) + 1024) & 1023;
+        const cR = (w - (p.delayL + 6) + 1024) & 1023;
+
+        mixL += this.delayBufL[rL] * p.gainL + this.delayBufR[cL] * p.crossL;
+        mixR += this.delayBufR[rR] * p.gainR + this.delayBufL[cR] * p.crossR;
+      } else {
+        mixL += signal * p.gainL;
+        mixR += signal * p.gainR;
+      }
+    }
+
+    this.delayPos = (this.delayPos + 1) & 1023;
+
+    // しっかりした音量にしつつ、tanhでソフトリミット
+    return [
+      Math.tanh(mixL * 0.65),
+      Math.tanh(mixR * 0.65)
+    ];
+  }
+}
+
+// ==========================================
+// 2. VGM/VGZ 再生プレイヤー
+// ==========================================
+let audioCtx = null;
+let currentQSound = null;
+
+
+
+
+document.getElementById('fileInput').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  if (audioCtx) await audioCtx.close();
+
+  let bytes = new Uint8Array(await file.arrayBuffer());
+  if (bytes[0] === 0x1F && bytes[1] === 0x8B) {
+    const ds = new DecompressionStream('gzip');
+    const writer = ds.writable.getWriter();
+    writer.write(bytes);
+    writer.close();
+    bytes = new Uint8Array(await new Response(ds.readable).arrayBuffer());
+  }
+  const view = new DataView(bytes.buffer);
+
+  const version = view.getUint32(0x08, true);
+  const relLoop = view.getUint32(0x1C, true);
+  const loopOffset = relLoop ? (0x1C + relLoop) : 0;
+  const relData = (version >= 0x150) ? view.getUint32(0x34, true) : 0;
+  const dataOffset = relData ? (0x34 + relData) : 0x40;
+  let clock = (dataOffset >= 0xB8) ? view.getUint32(0xB4, true) : 0;
+  if (clock > 10000000) clock = Math.round(clock / 15);
+
+  let rom = new Int8Array(0);
+  let pos = dataOffset;
+  while (pos < bytes.length && bytes[pos] === 0x67) {
+    const type = bytes[pos + 2];
+    const blockSize = view.getUint32(pos + 3, true);
+    if (type === 0x8F) {
+      const totalSize = view.getUint32(pos + 7, true);
+      const startAddr = view.getUint32(pos + 11, true);
+      const pcm = bytes.subarray(pos + 15, pos + 7 + blockSize);
+      if (rom.length < totalSize) {
+        const next = new Int8Array(totalSize);
+        next.set(rom);
+        rom = next;
+      }
+      rom.set(new Int8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength), startAddr);
+    }
+    pos += 7 + blockSize;
+  }
+
+  currentQSound = new QSoundDSP(clock, rom);
+  currentQSound.enable3D =true;
+
+  let pc = pos;
+  let waitSamples = 0;
+
+  audioCtx = new AudioContext();
+  const outRate = audioCtx.sampleRate;
+  const node = audioCtx.createScriptProcessor(2048, 0, 2);
+
+  let vgmAcc = 0;
+  let chipAcc = 0;
+  let prevSample = [0, 0];
+  let curSample = [0, 0];
+
+  node.onaudioprocess = (ev) => {
+    const outL = ev.outputBuffer.getChannelData(0);
+    const outR = ev.outputBuffer.getChannelData(1);
+
+    for (let i = 0; i < outL.length; i++) {
+      vgmAcc += 44100.0 / outRate;
+      while (vgmAcc >= 1.0) {
+        vgmAcc -= 1.0;
+        if (waitSamples > 0) waitSamples--;
+
+        while (waitSamples === 0 && pc < bytes.length) {
+          const cmd = bytes[pc];
+          if (cmd === 0xC4) {
+            currentQSound.write(bytes[pc + 3], (bytes[pc + 1] << 8) | bytes[pc + 2]);
+            pc += 4;
+          } else if (cmd === 0x61) {
+            waitSamples += view.getUint16(pc + 1, true);
+            pc += 3;
+          } else if (cmd === 0x62) {
+            waitSamples += 735;
+            pc += 1;
+          } else if (cmd === 0x63) {
+            waitSamples += 882;
+            pc += 1;
+          } else if (cmd >= 0x70 && cmd <= 0x7F) {
+            waitSamples += (cmd & 0x0F) + 1;
+            pc += 1;
+          } else if (cmd === 0x67) {
+            const bSize = view.getUint32(pc + 3, true);
+            pc += 7 + bSize;
+          } else if (cmd === 0x66) {
+            pc = loopOffset ? loopOffset : bytes.length;
+            if (!loopOffset) break;
+          } else {
+            if (cmd >= 0x30 && cmd <= 0x3F) pc += 2;
+            else if (cmd >= 0x40 && cmd <= 0x5F) pc += 3;
+            else if (cmd >= 0xA0 && cmd <= 0xBF) pc += 3;
+            else if (cmd >= 0xC0 && cmd <= 0xDF) pc += 4;
+            else if (cmd >= 0xE0 && cmd <= 0xFF) pc += 5;
+            else pc += 1;
+          }
+        }
+      }
+
+      // 【改善2】24.1kHz -> 48kHz リサンプリング時の線形補間
+      chipAcc += currentQSound.nativeRate / outRate;
+      while (chipAcc >= 1.0) {
+        chipAcc -= 1.0;
+        prevSample = curSample;
+        curSample = currentQSound.step();
+      }
+
+      const t = chipAcc;
+      outL[i] = prevSample[0] + (curSample[0] - prevSample[0]) * t;
+      outR[i] = prevSample[1] + (curSample[1] - prevSample[1]) * t;
+    }
+  };
+
+  node.connect(audioCtx.destination);
   
+  log(`再生中: ${file.name} (Clock: ${clock}Hz, ROM: ${(rom.length/1024).toFixed(1)}KB)`);
+});
+    </script>
 </body>
 </html>
