@@ -5,45 +5,69 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>QSound</title>
 <style>
+  body { font-family: system-ui, sans-serif; margin: 16px; max-width: 640px; }
+  .row { margin: 10px 0; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .row label { min-width: 120px; }
+  input[type=range] { flex: 1; min-width: 160px; }
+  pre { background: #f4f4f4; padding: 8px; max-height: 160px; overflow: auto; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #1b1b1b; color: #e6e6e6; }
+    pre { background: #262626; }
+  }
 </style>
 </head>
 <body>
-<input type="file" id="fileInput" accept=".vgm,.vgz">
+<div class="row">
+  <input type="file" id="fileInput" accept=".vgm,.vgz">
+  <button id="pauseBtn" disabled>一時停止</button>
+</div>
+<div class="row">
+  <label for="gain">マスター音量</label>
+  <input type="range" id="gain" min="0.3" max="3" step="0.05" value="1.8">
+  <span id="gainV">1.80</span>
+</div>
+<div class="row">
+  <label for="rev">リバーブ量</label>
+  <input type="range" id="rev" min="0" max="2" step="0.05" value="1">
+  <span id="revV">1.00</span>
+</div>
+<div class="row">
+  <label><input type="checkbox" id="en3d" checked> 3Dオーディオ (QSound)</label>
+</div>
 <pre id="log"></pre>
-<script>
-const log = (msg) => {
-  const el = document.getElementById('log');
-  el.textContent += msg + '\n';
-  el.scrollTop = el.scrollHeight;
-};
+
+<!-- AudioWorklet側(オーディオスレッド)で動くコード -->
+<script id="worklet-src" type="text/plain">
+// ==========================================
+// QSound DSP
+// ==========================================
 class QSoundDSP {
   constructor(clock, rom) {
-    // 60MHz基準なら clock / 2 / 1248、4MHz基準なら clock / 166.0
+    if (!clock) clock = 4000000;
+    // 60MHz基準なら clock / 2 / 1248、4MHz基準なら clock / 166
     this.nativeRate = (clock > 10000000) ? (clock / 2.0 / 1248.0) : (clock / 166.0);
     this.rom = rom;
     this.enable3D = true;
+    this.reverbLevel = 1.0;
 
     this.channels = Array.from({ length: 16 }, () => ({
-      bank: 0,
-      addr: 0,
-      pitch: 0,
-      loopLen: 0,
-      endAddr: 0,
-      vol: 0,
-      pan: 0x0120,
-      reverbSend: 0, // 0xBA + ch
-      active: false
+      bank: 0, addr: 0, pitch: 0, loopLen: 0, endAddr: 0,
+      vol: 0, pan: 0x0120, reverbSend: 0, active: false
     }));
 
-    this.reverbVol = 0;      // 0x93
-    this.reverbDelay = 0x554; // 0xD9 + 0x0554
+    // リバーブ (モノラルのエコー + フィードバック内ローパス)
+    this.feedback = 0;          // 0x93 : echo feedback
+    this.reverbDelay = 0x554;   // 0xD9 + 0x0554
     this.reverbBuf = new Float32Array(8192);
     this.reverbPos = 0;
+    this.reverbLP = 0;
 
-    // 3Dオーディオ用の左右ディレイライン
-    this.delayBufL = new Float32Array(1024);
-    this.delayBufR = new Float32Array(1024);
+    // 3D用: チャンネルごとの独立ディレイライン (32サンプル)
+    this.dly = new Float32Array(16 * 32);
     this.delayPos = 0;
+
+    this.outL = 0;
+    this.outR = 0;
 
     this.panTable = Array.from({ length: 33 }, (_, i) => {
       const norm = (i - 16) / 16.0;
@@ -60,266 +84,427 @@ class QSoundDSP {
   }
 
   write(reg, val) {
+    val &= 0xFFFF;
     if (reg < 0x80) {
       const chIdx = reg >> 3;
       const param = reg & 0x07;
-
       if (param === 0) {
-        // 【最重要修正】qsound.cpp仕様: (((ch - 1) << 3) & 0x78) が sample bank
-        // 書き込まれたレジスタの「次のチャンネル」のバンクとして設定する
-        const targetCh = (chIdx + 1) & 0x0F;
-        this.channels[targetCh].bank = (val & 0x7FFF) << 16;
+        // qsound.cpp仕様: 書き込まれたレジスタの「次のチャンネル」のサンプルバンク
+        this.channels[(chIdx + 1) & 0x0F].bank = (val & 0x7FFF) << 16;
       } else {
         const ch = this.channels[chIdx];
         if (param === 1) {
           ch.addr = (val << 12) | (ch.addr & 0x0FFF);
           ch.active = true;
-        } else if (param === 2) {
-          ch.pitch = val;
-        } else if (param === 3) {
-          ch.addr = (ch.addr & 0xFFFFF000) | (val & 0x0FFF);
-        } else if (param === 4) {
-          ch.loopLen = val;
-        } else if (param === 5) {
-          ch.endAddr = val;
-        } else if (param === 6) {
-          ch.vol = val;
-          if (val === 0) ch.active = false;
-        }
+        } else if (param === 2) ch.pitch = val;
+        else if (param === 3) ch.addr = (ch.addr & 0xFFFFF000) | (val & 0x0FFF);
+        else if (param === 4) ch.loopLen = val;
+        else if (param === 5) ch.endAddr = val;
+        else if (param === 6) ch.vol = val; // vol=0でもボイスは進行し続ける
       }
     } else if (reg >= 0x80 && reg < 0x90) {
       this.channels[reg - 0x80].pan = val;
     } else if (reg === 0x93) {
-      // リバーブ全体の戻り音量
-      this.reverbVol = val;
-    // write() 内（レジスタ追加）
-    } else if (reg === 0x93) {
-      this.reverbVol = val;
+      this.feedback = val;
     } else if (reg >= 0xBA && reg < 0xCA) {
       this.channels[reg - 0xBA].reverbSend = val;
     } else if (reg === 0xD9) {
-      // qsound.cpp仕様: 0xd9 reverb delay (need to add 0x0554)
       this.reverbDelay = (val + 0x0554) & 0x1FFF;
-    
-    } else if (reg >= 0xBA && reg < 0xCA) {
-      // 各チャンネルのリバーブ送り量 (ch + 0xba)
-      this.channels[reg - 0xBA].reverbSend = val;
     }
   }
 
+  rd(i) {
+    return (i >= 0 && i < this.rom.length) ? this.rom[i] : 0;
+  }
+
+  // 4点3次(Catmull-Rom)補間
+  cubic(base, f) {
+    const y0 = this.rd(base - 1), y1 = this.rd(base);
+    const y2 = this.rd(base + 1), y3 = this.rd(base + 2);
+    const c1 = 0.5 * (y2 - y0);
+    const c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+    const c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+    return (((c3 * f + c2) * f + c1) * f + y1) / 128.0;
+  }
+
+  // 高ピッチ時は区間内を複数点サンプルして平均(簡易アンチエイリアス)
+  fetch(ch) {
+    const pitch = ch.pitch;
+    const n = pitch > 4096 ? Math.min(4, Math.ceil(pitch / 4096)) : 1;
+    let acc = 0;
+    for (let j = 0; j < n; j++) {
+      const a = ch.addr + ((pitch * j / n) | 0);
+      acc += this.cubic(ch.bank + (a >>> 12), (a & 0x0FFF) / 4096.0);
+    }
+    return acc / n;
+  }
+
   step() {
-    let mixL = 0;
-    let mixR = 0;
-    let reverbIn = 0;
+    let mixL = 0, mixR = 0, reverbIn = 0;
+    const w = this.delayPos;
+    const wi = w & 31;
+    const use3D = this.enable3D;
 
     for (let i = 0; i < 16; i++) {
       const ch = this.channels[i];
-      if (!ch.active || ch.vol === 0 || ch.pitch === 0) continue;
+      const base = i << 5;
+      if (!ch.active || ch.pitch === 0) { this.dly[base + wi] = 0; continue; }
 
-      const offset = ch.addr >>> 12;
-      // 【修正】下位12bit (0x0FFF) を小数部として正しく取得
-      const frac = (ch.addr & 0x0FFF) / 4096.0;
-      const romIdx = ch.bank | offset;
+      const signal = ch.vol !== 0 ? this.fetch(ch) * (ch.vol / 4096.0) : 0;
 
-      let s0 = 0, s1 = 0;
-      if (romIdx < this.rom.length) {
-        s0 = this.rom[romIdx] / 128.0;
-        s1 = (romIdx + 1 < this.rom.length) ? (this.rom[romIdx + 1] / 128.0) : s0;
-      }
-      const sample = s0 + (s1 - s0) * frac;
-
+      // アドレス進行・ループ処理
       ch.addr = (ch.addr + ch.pitch) >>> 0;
       const nextOffset = ch.addr >>> 12;
       if (ch.endAddr > 0 && nextOffset >= ch.endAddr) {
         if (ch.loopLen > 0) {
-          ch.addr = ((nextOffset - ch.loopLen) << 12) | (ch.addr & 0x0FFF);
+          ch.addr = ((Math.max(0, nextOffset - ch.loopLen) << 12) | (ch.addr & 0x0FFF)) >>> 0;
         } else {
           ch.active = false;
-          // ch.vol は破壊しない
         }
       }
 
-      // 【修正】4.12固定小数点 (4096基準) で音量スケーリング
-      const amp = ch.vol / 4096.0;
-      const signal = sample * amp;
-
-      // リバーブへの送り込み加算
-      if (ch.reverbSend > 0) {
-        reverbIn += signal * (ch.reverbSend / 4096.0);
-      }
+      if (ch.reverbSend > 0) reverbIn += signal * (ch.reverbSend / 8192.0);
 
       let panIdx = (ch.pan & 0xFF) - 0x10;
-      panIdx = Math.max(0, Math.min(32, panIdx));
+      panIdx = panIdx < 0 ? 0 : (panIdx > 32 ? 32 : panIdx);
       const p = this.panTable[panIdx];
 
-      if (this.enable3D) {
-        const w = this.delayPos;
-        this.delayBufL[w] = signal;
-        this.delayBufR[w] = signal;
-
-        const rL = (w - p.delayL + 1024) & 1023;
-        const rR = (w - p.delayR + 1024) & 1023;
-        const cL = (w - (p.delayR + 6) + 1024) & 1023;
-        const cR = (w - (p.delayL + 6) + 1024) & 1023;
-
-        mixL += this.delayBufL[rL] * p.gainL + this.delayBufR[cL] * p.crossL;
-        mixR += this.delayBufR[rR] * p.gainR + this.delayBufL[cR] * p.crossR;
+      if (use3D) {
+        this.dly[base + wi] = signal;
+        const rL = base + ((w - p.delayL) & 31);
+        const rR = base + ((w - p.delayR) & 31);
+        const cL = base + ((w - (p.delayR + 6)) & 31);
+        const cR = base + ((w - (p.delayL + 6)) & 31);
+        mixL += this.dly[rL] * p.gainL + this.dly[cL] * p.crossL;
+        mixR += this.dly[rR] * p.gainR + this.dly[cR] * p.crossR;
       } else {
         mixL += signal * p.gainL;
         mixR += signal * p.gainR;
       }
     }
 
+    // リバーブ: フィードバック経路にローパス(高域減衰)を入れて金属的な響きを抑える
     const readPos = (this.reverbPos - this.reverbDelay + 8192) & 8191;
     const delayed = this.reverbBuf[readPos];
-
-    this.reverbBuf[this.reverbPos] = reverbIn + delayed * 0.35;
+    this.reverbLP += (delayed - this.reverbLP) * 0.55;
+    const fb = Math.min(0.9, this.feedback / 16384.0);
+    this.reverbBuf[this.reverbPos] = reverbIn + this.reverbLP * fb;
     this.reverbPos = (this.reverbPos + 1) & 8191;
 
-    // 戻り音量も控えめにスケーリング
-    const revOut = delayed * (this.reverbVol / 16384.0);
-   
-    mixL += revOut;
-    mixR += revOut;
+    const revOut = delayed * this.reverbLevel;
+    this.delayPos = (w + 1) & 31;
 
-    this.delayPos = (this.delayPos + 1) & 1023;
-
-    // 4096基準にした分、全体の出力ゲインを適正化
-    return [
-      Math.tanh(mixL * 2.4),
-      Math.tanh(mixR * 2.4)
-    ];
+    this.outL = mixL + revOut;
+    this.outR = mixR + revOut;
   }
 }
 
 // ==========================================
-// 2. VGM/VGZ 再生プレイヤー
+// 高品質リサンプラ (窓付きsinc, 64tap, 位相256分割+線形補間)
 // ==========================================
+class Resampler {
+  constructor(inRate, outRate) {
+    this.T = 64;
+    this.P = 256;
+    const T = this.T, P = this.P;
+    const fc = 0.5 * Math.min(1, outRate / inRate) - 0.03; // 入力サンプルレート比のカットオフ
+    this.tab = new Float32Array((P + 1) * T);
+    for (let p = 0; p <= P; p++) {
+      const x = p / P;
+      let sum = 0;
+      for (let k = 0; k < T; k++) {
+        const d = k - (T / 2 - 1) - x;
+        const u = d / (T / 2);
+        let w = 0;
+        if (Math.abs(u) < 1) {
+          // Blackman-Harris窓
+          w = 0.35875 + 0.48829 * Math.cos(Math.PI * u)
+            + 0.14128 * Math.cos(2 * Math.PI * u) + 0.01168 * Math.cos(3 * Math.PI * u);
+        }
+        const a = 2 * fc * d;
+        const s = (a === 0) ? 1 : Math.sin(Math.PI * a) / (Math.PI * a);
+        const h = 2 * fc * s * w;
+        this.tab[p * T + k] = h;
+        sum += h;
+      }
+      for (let k = 0; k < T; k++) this.tab[p * T + k] /= sum;
+    }
+    this.hl = new Float32Array(T);
+    this.hr = new Float32Array(T);
+    this.head = 0;
+    this.l = 0;
+    this.r = 0;
+  }
+
+  push(l, r) {
+    this.head = (this.head + 1) & 63;
+    this.hl[this.head] = l;
+    this.hr[this.head] = r;
+  }
+
+  get(x) {
+    const T = this.T;
+    const pos = x * this.P;
+    const i = pos | 0;
+    const f = pos - i;
+    const t0 = i * T, t1 = t0 + T;
+    let l = 0, r = 0;
+    for (let k = 0; k < T; k++) {
+      const c = this.tab[t0 + k] * (1 - f) + this.tab[t1 + k] * f;
+      const idx = (this.head - 63 + k) & 63;
+      l += this.hl[idx] * c;
+      r += this.hr[idx] * c;
+    }
+    this.l = l;
+    this.r = r;
+  }
+}
+
+function softClip(x) {
+  const a = Math.abs(x);
+  if (a < 0.7) return x;
+  const y = 0.7 + 0.3 * Math.tanh((a - 0.7) / 0.3);
+  return x < 0 ? -y : y;
+}
+
+// ==========================================
+// VGM再生 + 出力段
+// ==========================================
+class QSoundPlayer {
+  constructor(msg, outRate) {
+    this.bytes = new Uint8Array(msg.bytes);
+    this.view = new DataView(this.bytes.buffer);
+    this.pc = msg.pc;
+    this.loopOffset = msg.loopOffset;
+    this.outRate = outRate;
+    this.dsp = new QSoundDSP(msg.clock, new Int8Array(msg.rom));
+    this.rs = new Resampler(this.dsp.nativeRate, outRate);
+    this.ratio = this.dsp.nativeRate / outRate;
+    this.waitSamples = 0;
+    this.vgmAcc = 0;
+    this.chipAcc = 0;
+    this.ended = false;
+    this.onEnd = null;
+    this.gain = 1.8;
+    this.dcR = 1 - 2 * Math.PI * 5 / outRate; // 5Hz ハイパス
+    this.xl = 0; this.yl = 0; this.xr = 0; this.yr = 0;
+    this.fade = 0;
+  }
+
+  tickVGM() {
+    if (this.waitSamples > 0) this.waitSamples--;
+    const bytes = this.bytes, view = this.view;
+    let guard = 0;
+    while (this.waitSamples === 0 && !this.ended) {
+      if (this.pc >= bytes.length || ++guard > 100000) { this.finish(); break; }
+      const cmd = bytes[this.pc];
+      if (cmd === 0xC4) {
+        this.dsp.write(bytes[this.pc + 3], (bytes[this.pc + 1] << 8) | bytes[this.pc + 2]);
+        this.pc += 4;
+      } else if (cmd === 0x61) {
+        this.waitSamples += view.getUint16(this.pc + 1, true);
+        this.pc += 3;
+      } else if (cmd === 0x62) { this.waitSamples += 735; this.pc += 1; }
+      else if (cmd === 0x63) { this.waitSamples += 882; this.pc += 1; }
+      else if (cmd >= 0x70 && cmd <= 0x7F) { this.waitSamples += (cmd & 0x0F) + 1; this.pc += 1; }
+      else if (cmd === 0x67) { this.pc += 7 + view.getUint32(this.pc + 3, true); }
+      else if (cmd === 0x68) { this.pc += 12; }
+      else if (cmd === 0x66) {
+        if (this.loopOffset) this.pc = this.loopOffset;
+        else this.finish();
+      } else {
+        if ((cmd >= 0x30 && cmd <= 0x3F) || cmd === 0x4F || cmd === 0x50) this.pc += 2;
+        else if (cmd >= 0x40 && cmd <= 0x5F) this.pc += 3;
+        else if (cmd >= 0xA0 && cmd <= 0xBF) this.pc += 3;
+        else if (cmd >= 0xC0 && cmd <= 0xDF) this.pc += 4;
+        else if (cmd >= 0xE0 && cmd <= 0xFF) this.pc += 5;
+        else this.pc += 1;
+      }
+    }
+  }
+
+  finish() {
+    if (!this.ended) {
+      this.ended = true;
+      if (this.onEnd) this.onEnd();
+    }
+  }
+
+  render(outL, outR) {
+    const dsp = this.dsp, rs = this.rs;
+    const vgmInc = 44100.0 / this.outRate;
+    for (let i = 0; i < outL.length; i++) {
+      this.vgmAcc += vgmInc;
+      while (this.vgmAcc >= 1.0) {
+        this.vgmAcc -= 1.0;
+        this.tickVGM();
+      }
+
+      this.chipAcc += this.ratio;
+      while (this.chipAcc >= 1.0) {
+        this.chipAcc -= 1.0;
+        dsp.step();
+        rs.push(dsp.outL, dsp.outR);
+      }
+      rs.get(this.chipAcc);
+
+      let l = rs.l * this.gain;
+      let r = rs.r * this.gain;
+
+      // DCブロック
+      const yl = l - this.xl + this.dcR * this.yl; this.xl = l; this.yl = yl;
+      const yr = r - this.xr + this.dcR * this.yr; this.xr = r; this.yr = yr;
+
+      // 開始時のクリック防止フェードイン
+      let f = 1;
+      if (this.fade < 1) { this.fade += 1 / 2400; f = this.fade; }
+
+      outL[i] = softClip(yl) * f;
+      outR[i] = softClip(yr) * f;
+    }
+  }
+}
+
+class QSoundProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.player = null;
+    this.params = { gain: 1.8, reverb: 1.0, enable3D: true };
+    this.port.onmessage = (e) => {
+      const m = e.data;
+      if (m.type === 'load') {
+        this.player = new QSoundPlayer(m, sampleRate);
+        this.player.onEnd = () => this.port.postMessage({ type: 'ended' });
+        this.apply();
+      } else if (m.type === 'params') {
+        Object.assign(this.params, m.params);
+        this.apply();
+      }
+    };
+  }
+  apply() {
+    if (!this.player) return;
+    this.player.gain = this.params.gain;
+    this.player.dsp.reverbLevel = this.params.reverb;
+    this.player.dsp.enable3D = this.params.enable3D;
+  }
+  process(inputs, outputs) {
+    const out = outputs[0];
+    const L = out[0], R = out[1] || out[0];
+    if (!this.player) { L.fill(0); if (R !== L) R.fill(0); return true; }
+    this.player.render(L, R);
+    return true;
+  }
+}
+registerProcessor('qsound', QSoundProcessor);
+</script>
+
+<script>
+const log = (msg) => {
+  const el = document.getElementById('log');
+  el.textContent += msg + '\n';
+  el.scrollTop = el.scrollHeight;
+};
+
 let audioCtx = null;
-let currentQSound = null;
+let node = null;
+let workletUrl = null;
 
+const ui = {
+  gain: document.getElementById('gain'),
+  rev: document.getElementById('rev'),
+  en3d: document.getElementById('en3d'),
+  pause: document.getElementById('pauseBtn')
+};
 
+function sendParams() {
+  document.getElementById('gainV').textContent = (+ui.gain.value).toFixed(2);
+  document.getElementById('revV').textContent = (+ui.rev.value).toFixed(2);
+  if (!node) return;
+  node.port.postMessage({
+    type: 'params',
+    params: { gain: +ui.gain.value, reverb: +ui.rev.value, enable3D: ui.en3d.checked }
+  });
+}
+ui.gain.addEventListener('input', sendParams);
+ui.rev.addEventListener('input', sendParams);
+ui.en3d.addEventListener('change', sendParams);
 
+ui.pause.addEventListener('click', async () => {
+  if (!audioCtx) return;
+  if (audioCtx.state === 'running') { await audioCtx.suspend(); ui.pause.textContent = '再開'; }
+  else { await audioCtx.resume(); ui.pause.textContent = '一時停止'; }
+});
 
 document.getElementById('fileInput').addEventListener('change', async (e) => {
   const file = e.target.files[0];
   if (!file) return;
-  if (audioCtx) await audioCtx.close();
+  try {
+    if (audioCtx) { await audioCtx.close(); audioCtx = null; node = null; }
 
-  let bytes = new Uint8Array(await file.arrayBuffer());
-  if (bytes[0] === 0x1F && bytes[1] === 0x8B) {
-    const ds = new DecompressionStream('gzip');
-    const writer = ds.writable.getWriter();
-    writer.write(bytes);
-    writer.close();
-    bytes = new Uint8Array(await new Response(ds.readable).arrayBuffer());
-  }
-  const view = new DataView(bytes.buffer);
-
-  const version = view.getUint32(0x08, true);
-  const relLoop = view.getUint32(0x1C, true);
-  const loopOffset = relLoop ? (0x1C + relLoop) : 0;
-  const relData = (version >= 0x150) ? view.getUint32(0x34, true) : 0;
-  const dataOffset = relData ? (0x34 + relData) : 0x40;
-  let clock = (dataOffset >= 0xB8) ? view.getUint32(0xB4, true) : 0;
-  if (clock > 10000000) clock = Math.round(clock / 15);
-
-  let rom = new Int8Array(0);
-  let pos = dataOffset;
-  while (pos < bytes.length && bytes[pos] === 0x67) {
-    const type = bytes[pos + 2];
-    const blockSize = view.getUint32(pos + 3, true);
-    if (type === 0x8F) {
-      const totalSize = view.getUint32(pos + 7, true);
-      const startAddr = view.getUint32(pos + 11, true);
-      const pcm = bytes.subarray(pos + 15, pos + 7 + blockSize);
-      if (rom.length < totalSize) {
-        const next = new Int8Array(totalSize);
-        next.set(rom);
-        rom = next;
-      }
-      rom.set(new Int8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength), startAddr);
+    let bytes = new Uint8Array(await file.arrayBuffer());
+    if (bytes[0] === 0x1F && bytes[1] === 0x8B) {
+      const ds = new DecompressionStream('gzip');
+      const writer = ds.writable.getWriter();
+      writer.write(bytes);
+      writer.close();
+      bytes = new Uint8Array(await new Response(ds.readable).arrayBuffer());
     }
-    pos += 7 + blockSize;
-  }
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
-  currentQSound = new QSoundDSP(clock, rom);
-  currentQSound.enable3D =true;
+    const version = view.getUint32(0x08, true);
+    const relLoop = view.getUint32(0x1C, true);
+    const loopOffset = relLoop ? (0x1C + relLoop) : 0;
+    const relData = (version >= 0x150) ? view.getUint32(0x34, true) : 0;
+    const dataOffset = relData ? (0x34 + relData) : 0x40;
+    let clock = (dataOffset >= 0xB8) ? view.getUint32(0xB4, true) : 0;
+    if (clock > 10000000) clock = Math.round(clock / 15);
 
-  let pc = pos;
-  let waitSamples = 0;
-
-  audioCtx = new AudioContext();
-  const outRate = audioCtx.sampleRate;
-  const node = audioCtx.createScriptProcessor(2048, 0, 2);
-
-  let vgmAcc = 0;
-  let chipAcc = 0;
-  let prevSample = [0, 0];
-  let curSample = [0, 0];
-
-  node.onaudioprocess = (ev) => {
-    const outL = ev.outputBuffer.getChannelData(0);
-    const outR = ev.outputBuffer.getChannelData(1);
-
-    for (let i = 0; i < outL.length; i++) {
-      vgmAcc += 44100.0 / outRate;
-      while (vgmAcc >= 1.0) {
-        vgmAcc -= 1.0;
-        if (waitSamples > 0) waitSamples--;
-
-        while (waitSamples === 0 && pc < bytes.length) {
-          const cmd = bytes[pc];
-          if (cmd === 0xC4) {
-            currentQSound.write(bytes[pc + 3], (bytes[pc + 1] << 8) | bytes[pc + 2]);
-            pc += 4;
-          } else if (cmd === 0x61) {
-            waitSamples += view.getUint16(pc + 1, true);
-            pc += 3;
-          } else if (cmd === 0x62) {
-            waitSamples += 735;
-            pc += 1;
-          } else if (cmd === 0x63) {
-            waitSamples += 882;
-            pc += 1;
-          } else if (cmd >= 0x70 && cmd <= 0x7F) {
-            waitSamples += (cmd & 0x0F) + 1;
-            pc += 1;
-          } else if (cmd === 0x67) {
-            const bSize = view.getUint32(pc + 3, true);
-            pc += 7 + bSize;
-          } else if (cmd === 0x66) {
-            pc = loopOffset ? loopOffset : bytes.length;
-            if (!loopOffset) break;
-          } else {
-            if (cmd >= 0x30 && cmd <= 0x3F) pc += 2;
-            else if (cmd >= 0x40 && cmd <= 0x5F) pc += 3;
-            else if (cmd >= 0xA0 && cmd <= 0xBF) pc += 3;
-            else if (cmd >= 0xC0 && cmd <= 0xDF) pc += 4;
-            else if (cmd >= 0xE0 && cmd <= 0xFF) pc += 5;
-            else pc += 1;
-          }
+    let rom = new Int8Array(0);
+    let pos = dataOffset;
+    while (pos < bytes.length && bytes[pos] === 0x67) {
+      const type = bytes[pos + 2];
+      const blockSize = view.getUint32(pos + 3, true);
+      if (type === 0x8F) {
+        const totalSize = view.getUint32(pos + 7, true);
+        const startAddr = view.getUint32(pos + 11, true);
+        const pcm = bytes.subarray(pos + 15, pos + 7 + blockSize);
+        if (rom.length < totalSize) {
+          const next = new Int8Array(totalSize);
+          next.set(rom);
+          rom = next;
         }
+        rom.set(new Int8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength), startAddr);
       }
-
-      // 【改善2】24.1kHz -> 48kHz リサンプリング時の線形補間
-      chipAcc += currentQSound.nativeRate / outRate;
-      while (chipAcc >= 1.0) {
-        chipAcc -= 1.0;
-        prevSample = curSample;
-        curSample = currentQSound.step();
-      }
-
-      const t = chipAcc;
-      outL[i] = prevSample[0] + (curSample[0] - prevSample[0]) * t;
-      outR[i] = prevSample[1] + (curSample[1] - prevSample[1]) * t;
+      pos += 7 + blockSize;
     }
-  };
 
-  node.connect(audioCtx.destination);
-  
-  log(`再生中: ${file.name} (Clock: ${clock}Hz, ROM: ${(rom.length/1024).toFixed(1)}KB)`);
+    audioCtx = new AudioContext({ latencyHint: 'playback' });
+    if (!workletUrl) {
+      const src = document.getElementById('worklet-src').textContent;
+      workletUrl = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+    }
+    await audioCtx.audioWorklet.addModule(workletUrl);
+    node = new AudioWorkletNode(audioCtx, 'qsound', { numberOfInputs: 0, outputChannelCount: [2] });
+    node.port.onmessage = (ev) => { if (ev.data.type === 'ended') log('曲の終端に達しました (リバーブ残響のみ継続)'); };
+
+    const bytesBuf = bytes.slice().buffer;
+    const romBuf = rom.buffer;
+    node.port.postMessage(
+      { type: 'load', bytes: bytesBuf, pc: pos, loopOffset, clock, rom: romBuf },
+      [bytesBuf, romBuf]
+    );
+    sendParams();
+    node.connect(audioCtx.destination);
+    ui.pause.disabled = false;
+    ui.pause.textContent = '一時停止';
+
+    log(`再生中: ${file.name} (Clock: ${clock}Hz, ROM: ${(rom.length / 1024).toFixed(1)}KB, 出力: ${audioCtx.sampleRate}Hz)`);
+  } catch (err) {
+    log('エラー: ' + err.message);
+    console.error(err);
+  }
 });
-    </script>
+</script>
 </body>
 </html>
